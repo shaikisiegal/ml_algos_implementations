@@ -1,6 +1,6 @@
 """End-to-end: photo -> cup size, volume, current liquid, and a target fill line."""
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 import cv2
@@ -33,6 +33,7 @@ class Measurement:
         g = self.geometry
         out = {
             "view_angle_deg": round(math.degrees(g.tilt), 1),
+            "phone_roll_deg": round(math.degrees(g.roll), 1),
             "height_cm": round(g.height, 2),
             "rim_diameter_cm": round(2 * g.rim_radius, 2),
             "bottom_diameter_cm": round(2 * g.bottom_radius, 2),
@@ -48,8 +49,33 @@ class Measurement:
         return out
 
 
-def measure(img, rim_diameter_cm, target_ml=None, wall_cm=0.3, base_cm=0.5,
-            camera=None, bbox=None):
+def rescale(g, k):
+    """Same picture, whole scene k times bigger (and k times farther away)."""
+    return replace(g, axis_x=g.axis_x * k, bottom_up=g.bottom_up * k,
+                   bottom_depth=g.bottom_depth * k, height=g.height * k,
+                   rim_radius=g.rim_radius * k, bottom_radius=g.bottom_radius * k)
+
+
+def scale_to_capacity(g, capacity_ml):
+    """Scale factor that makes the cup hold exactly `capacity_ml` when full to the brim."""
+    lo, hi = 0.2, 5.0
+    for _ in range(50):
+        mid = (lo * hi) ** 0.5
+        if rescale(g, mid).capacity < capacity_ml:
+            lo = mid
+        else:
+            hi = mid
+    return (lo * hi) ** 0.5
+
+
+def measure(img, rim_diameter_cm=None, target_ml=None, wall_cm=0.3, base_cm=0.5,
+            camera=None, bbox=None, known_capacity_ml=None):
+    """Give either the rim diameter (ruler) or the cup's known full volume to set the scale."""
+    if rim_diameter_cm is None and known_capacity_ml is None:
+        raise ValueError("Need rim_diameter_cm or known_capacity_ml to know the real size.")
+    # The fit always runs at a fixed nominal size and is scaled afterwards, so the
+    # shape found never depends on the size given (the picture is the same at any scale).
+    NOMINAL = 8.0
     h, w = img.shape[:2]
     cam = camera or Camera.for_image(w, h)
     warnings = []
@@ -66,17 +92,15 @@ def measure(img, rim_diameter_cm, target_ml=None, wall_cm=0.3, base_cm=0.5,
     a_b = 0.8 * rim.a
     b_b = a_b * squash_at(ymax)
     bottom = Ellipse(rim.cx, ymax - b_b, a_b, b_b)
-    g = solve_geometry(cam, rim, bottom, rim_diameter_cm, wall_cm, base_cm)
+    g = solve_geometry(cam, rim, bottom, NOMINAL, wall_cm, base_cm)
 
-    # exact refinement against the cup outline
-    outline = fitting.outline_points(cup)
-    for _ in range(3):  # later passes re-pick the points using the improved fit
-        rim_pts = outline[outline[:, 1] <= rim.cy]
-        bottom_pts = outline[(outline[:, 1] >= bottom.cy) &
-                             (np.abs(outline[:, 0] - bottom.cx) < 0.7 * bottom.a)]
-        g = fitting.refine_geometry(g, rim_pts, bottom_pts)
-        rim = g.ellipse_at(g.height, g.rim_radius)
-        bottom = g.ellipse_at(0.0, g.bottom_radius)
+    # exact refinement: predicted outline vs the cup's outline
+    g = fitting.refine_geometry(g, fitting.outline_points(cup),
+                                fitting.inner_edge_distance(img, cup))
+    if known_capacity_ml is not None:
+        g = rescale(g, scale_to_capacity(g, known_capacity_ml))
+    else:
+        g = rescale(g, rim_diameter_cm / NOMINAL)
     rim = g.ellipse_at(g.height, g.rim_radius)
     bottom = g.ellipse_at(0.0, g.bottom_radius)
 
@@ -112,11 +136,15 @@ ORANGE = (0, 140, 255)
 WHITE = (255, 255, 255)
 
 
-def _draw_level(img, e: Ellipse, color, thick):
-    c = (int(round(e.cx)), int(round(e.cy)))
-    ax = (max(int(round(e.a)), 1), max(int(round(e.b)), 1))
-    cv2.ellipse(img, c, ax, 0, 180, 360, color, max(thick // 2, 1), cv2.LINE_AA)  # back half
-    cv2.ellipse(img, c, ax, 0, 0, 180, color, thick, cv2.LINE_AA)                # front half
+def _draw_level(img, g, z, color, thick):
+    """Draw the inner-wall circle at height z: back half thin, front half thick.
+    Returns its leftmost and rightmost image points (for labels)."""
+    pts = g.project_circle(z, float(g.inner_radius(z)), 360)
+    back, front = pts[:181], np.concatenate([pts[180:], pts[:1]])
+    for part, t in ((back, max(thick // 2, 1)), (front, thick)):
+        cv2.polylines(img, [np.round(part * 16).astype(np.int32)], False, color, t,
+                      cv2.LINE_AA, shift=4)
+    return pts[np.argmin(pts[:, 0])], pts[np.argmax(pts[:, 0])]
 
 
 def _label(img, text, org, color, scale, right_align=False):
@@ -136,15 +164,13 @@ def annotate(img, m: Measurement):
     thick = max(int(3 * scale), 2)
 
     if m.liquid_level_cm is not None:
-        e = g.ellipse_at(m.liquid_level_cm, g.inner_radius(m.liquid_level_cm))
-        _draw_level(out, e, GREEN, thick)
-        _label(out, f"Now: {m.current_ml:.0f} ml", (e.cx - e.a - 12 * scale, e.cy + 10 * scale),
+        left, _ = _draw_level(out, g, m.liquid_level_cm, GREEN, thick)
+        _label(out, f"Now: {m.current_ml:.0f} ml", (left[0] - 12 * scale, left[1] + 10 * scale),
                GREEN, 0.8 * scale, right_align=True)
 
     if m.target_ml is not None and m.target_level_cm is not None:
-        e = g.ellipse_at(m.target_level_cm, g.inner_radius(m.target_level_cm))
-        _draw_level(out, e, ORANGE, thick)
-        _label(out, f"Fill to: {m.target_ml:.0f} ml", (e.cx + e.a + 12 * scale, e.cy + 10 * scale),
+        _, right = _draw_level(out, g, m.target_level_cm, ORANGE, thick)
+        _label(out, f"Fill to: {m.target_ml:.0f} ml", (right[0] + 12 * scale, right[1] + 10 * scale),
                ORANGE, 0.8 * scale)
 
     lines = [f"Cup: {m.capacity_ml:.0f} ml  (h {g.height:.1f} cm)",

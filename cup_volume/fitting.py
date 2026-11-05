@@ -144,27 +144,68 @@ def outline_points(mask):
     return c
 
 
-def refine_geometry(g0, rim_pts, bottom_pts):
-    """Adjust pose and shape so the exact projected rim/bottom circles hit the edge points.
+def _dist_to_polygon(pts, poly):
+    """Distance from each point to the boundary of a closed polygon (vectorised)."""
+    a = poly
+    b = np.roll(poly, -1, axis=0)
+    ab = b - a
+    t = ((pts[:, None, :] - a[None]) * ab[None]).sum(2) / np.maximum((ab ** 2).sum(1), 1e-9)[None]
+    proj = a[None] + np.clip(t, 0, 1)[..., None] * ab[None]
+    return np.linalg.norm(pts[:, None, :] - proj, axis=2).min(1)
 
-    Parameters fitted: tilt, axis_x, bottom_up, bottom_depth, height, bottom_radius.
-    The rim radius stays fixed: it is the known real-world scale.
+
+def silhouette(g, n=180):
+    """Predicted outline of the cup: a frustum is convex, so its outline is the convex
+    hull of the projected rim and bottom circles."""
+    pts = np.concatenate([g.project_circle(g.height, g.rim_radius, n),
+                          g.project_circle(0.0, g.bottom_radius, n)])
+    # pick hull vertices with OpenCV but keep full precision: the optimiser's tiny
+    # finite-difference steps would vanish in float32
+    idx = cv2.convexHull(pts.astype(np.float32), returnPoints=False)[:, 0]
+    return pts[idx]   # in hull order
+
+
+def inner_edge_distance(img, cup_mask):
+    """Distance (px) from every pixel to the nearest strong edge *inside* the cup,
+    e.g. the front of the rim, which is not on the outline."""
+    gray = cv2.GaussianBlur(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    edges = cv2.Canny(gray, 30, 90)
+    inside = cv2.erode(cup_mask.astype(np.uint8), np.ones((9, 9), np.uint8))
+    edges[inside == 0] = 0
+    return cv2.distanceTransform((edges == 0).astype(np.uint8), cv2.DIST_L2, 5)
+
+
+def refine_geometry(g0, outline, edge_dist=None):
+    """Adjust pose and shape so the predicted cup outline matches the observed one.
+
+    Parameters fitted: tilt, axis_x, bottom_up, bottom_depth, height, bottom_radius, roll.
+    The rim radius stays fixed: it is the known real-world scale. The whole outline is
+    used (rim, sides and bottom), which pins the shape down to a single answer.
     """
     from dataclasses import replace
     from scipy.optimize import least_squares
 
+    pts = outline[:: max(len(outline) // 400, 1)]   # ~400 points is plenty
+
     def make(p):
         return replace(g0, tilt=p[0], axis_x=p[1], bottom_up=p[2], bottom_depth=p[3],
-                       height=p[4], bottom_radius=p[5])
+                       height=p[4], bottom_radius=p[5], roll=p[6])
+
+    from scipy.ndimage import map_coordinates
+    phi = np.linspace(0, 2 * np.pi, 72, endpoint=False)
+    front_mid = (np.sin(phi) < 0) & (np.abs(np.cos(phi)) < 0.8)   # front of rim, away from the ends
 
     def residuals(p):
         g = make(p)
-        # top edge = back half of the rim; bottom edge = front half of the base
-        r1 = _dist_to_curve(rim_pts, g.project_circle(g.height, g.rim_radius, 720)[:360])
-        r2 = _dist_to_curve(bottom_pts, g.project_circle(0.0, g.bottom_radius, 720)[360:])
-        return np.concatenate([r1, r2])
+        r = _dist_to_polygon(pts, silhouette(g))
+        if edge_dist is None:
+            return r
+        front = g.project_circle(g.height, g.rim_radius, 72)[front_mid]
+        d = map_coordinates(edge_dist, [front[:, 1], front[:, 0]], order=1, mode="nearest")
+        return np.concatenate([r, 0.4 * d])
 
-    p0 = np.array([g0.tilt, g0.axis_x, g0.bottom_up, g0.bottom_depth, g0.height, g0.bottom_radius])
+    p0 = np.array([g0.tilt, g0.axis_x, g0.bottom_up, g0.bottom_depth, g0.height,
+                   g0.bottom_radius, g0.roll])
     res = least_squares(residuals, p0, loss="soft_l1", f_scale=2.0, x_scale="jac")
     return make(res.x)
 

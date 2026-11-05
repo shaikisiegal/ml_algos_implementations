@@ -1,6 +1,7 @@
 """Command line.
 
   python -m cup_volume photo.jpg --rim 8.5 --target 240 --out marked.jpg
+  python -m cup_volume photo.jpg --capacity 120 --target 50   # known full volume instead of a ruler
   python -m cup_volume demo --out demo.png
 """
 import argparse
@@ -29,6 +30,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="cup_volume", description="Cup volume from one angled photo.")
     p.add_argument("image", help="photo path, or 'demo' for a synthetic cup")
     p.add_argument("--rim", type=float, help="outer rim diameter in cm (measure once with a ruler)")
+    p.add_argument("--capacity", type=float, help="known volume of the cup filled to the brim, ml (instead of --rim)")
     p.add_argument("--target", type=float, help="amount you want in the cup, ml (e.g. 240 = 1 cup)")
     p.add_argument("--wall", type=float, default=0.3, help="wall thickness cm (default 0.3)")
     p.add_argument("--base", type=float, default=0.5, help="bottom thickness cm (default 0.5)")
@@ -48,8 +50,8 @@ def main(argv=None):
         img = cv2.imread(a.image)
         if img is None:
             sys.exit(f"Cannot read {a.image}")
-        if a.rim is None:
-            sys.exit("--rim is required for a real photo (outer rim diameter in cm)")
+        if a.rim is None and a.capacity is None:
+            sys.exit("Give --rim (rim diameter, cm) or --capacity (full volume, ml) for a real photo")
         rim, wall, base, target = a.rim, a.wall, a.base, a.target
         if a.focal35 is None:
             a.focal35 = exif_focal_35mm(a.image)
@@ -65,7 +67,8 @@ def main(argv=None):
         img = cv2.resize(img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
         bbox = tuple(int(v * k) for v in bbox) if bbox else None
     h, w = img.shape[:2]
-    m = measure(img, rim, target, wall, base, Camera.for_image(w, h, focal35), bbox)
+    m = measure(img, rim, target, wall, base, Camera.for_image(w, h, focal35), bbox,
+                known_capacity_ml=None if truth else a.capacity)
     result = m.summary()
     if truth:
         result["truth"] = {k: round(v, 1) for k, v in truth.items() if k != "geometry"}

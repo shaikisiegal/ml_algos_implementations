@@ -47,6 +47,7 @@ class CupGeometry:
     bottom_radius: float  # outer radius at the bottom (cm)
     wall: float = 0.3     # wall thickness (cm)
     base: float = 0.5     # bottom thickness (cm)
+    roll: float = 0.0     # phone rotated sideways (radians, + = clockwise in the image)
 
     # ---- shape ----
     def outer_radius(self, z):
@@ -113,7 +114,12 @@ class CupGeometry:
         away = radius * np.sin(phi)          # horizontal distance away from the camera
         up = up0 + away * s
         depth = d0 + away * c
-        return np.stack([cam.cx0 + cam.f * x / depth, cam.cy0 - cam.f * up / depth], 1)
+        u = cam.f * x / depth
+        v = -cam.f * up / depth
+        if self.roll:
+            c_, s_ = math.cos(self.roll), math.sin(self.roll)
+            u, v = c_ * u - s_ * v, s_ * u + c_ * v
+        return np.stack([cam.cx0 + u, cam.cy0 + v], 1)
 
     def level_from_ellipse_center(self, v):
         """Height above the table of a horizontal circle whose ellipse centre is at image row v."""
