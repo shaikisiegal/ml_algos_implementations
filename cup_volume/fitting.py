@@ -111,23 +111,22 @@ def symmetry_axis(mask):
 # ---------- ellipse fits ----------
 
 def fit_rim(mask):
-    """Axis-aligned ellipse through the upper edge of the cup mask.
-
-    (y-cy)^2/b^2 + dx^2/a^2 = 1  is linear in (2cy, b^2-cy^2, b^2/a^2):
-        y^2 = 2cy*y + D - E*dx^2
-    """
+    """Rough rim ellipse: its left/right ends are the widest row of the cup's upper part,
+    and its back edge is the top of the mask. (The front of the rim lies inside the
+    silhouette, so it can't be read from the outline.)"""
     cx = symmetry_axis(mask)
-    xs, ys = _column_edges(mask, top=True)
-    dx = xs - cx
-    half = (xs.max() - xs.min()) / 2
-    keep = np.abs(dx) < 0.85 * half
-    dx, ys = dx[keep], ys[keep]
-    A = np.stack([ys, np.ones_like(ys), -dx ** 2], 1)
-    (two_cy, D, E), *_ = np.linalg.lstsq(A, ys ** 2, rcond=None)
-    cy = two_cy / 2
-    b = np.sqrt(D + cy ** 2)
-    a = b / np.sqrt(E)
-    return Ellipse(cx, cy, float(a), float(b))
+    rows = np.nonzero(mask.any(1))[0]
+    top, bot = rows.min(), rows.max()
+    upper = rows[rows < top + 0.6 * (bot - top)]
+    widths = np.array([np.ptp(np.nonzero(mask[r])[0]) for r in upper], float)
+    widths = np.convolve(widths, np.ones(5) / 5, mode="same")   # smooth out jaggies
+    best = widths.max()
+    # below the rim's ends the walls keep the width almost the same, so take the highest
+    # row that is (nearly) the widest
+    cy = float(upper[np.argmax(widths >= best - 0.5)])
+    a = best / 2
+    b = max(cy - top, 1.0)
+    return Ellipse(cx, cy, float(a), float(min(b, a)))
 
 
 # ---------- exact refinement ----------

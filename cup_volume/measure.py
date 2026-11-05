@@ -70,7 +70,7 @@ def measure(img, rim_diameter_cm, target_ml=None, wall_cm=0.3, base_cm=0.5,
 
     # exact refinement against the cup outline
     outline = fitting.outline_points(cup)
-    for _ in range(2):  # second pass re-picks the points using the improved fit
+    for _ in range(3):  # later passes re-pick the points using the improved fit
         rim_pts = outline[outline[:, 1] <= rim.cy]
         bottom_pts = outline[(outline[:, 1] >= bottom.cy) &
                              (np.abs(outline[:, 0] - bottom.cx) < 0.7 * bottom.a)]
@@ -82,9 +82,11 @@ def measure(img, rim_diameter_cm, target_ml=None, wall_cm=0.3, base_cm=0.5,
 
     deg = math.degrees(g.tilt)
     if deg < 15:
-        warnings.append("Shot almost from the side: rim is hard to read. Aim ~30-60 deg from above.")
+        warnings.append("Shot almost from the side: rim is hard to read. Aim ~30-45 deg from above.")
     if deg > 75:
-        warnings.append("Shot almost from above: height is hard to read. Aim ~30-60 deg from above.")
+        warnings.append("Shot almost from above: height is hard to read. Aim ~30-45 deg from above.")
+    elif deg > 55:
+        warnings.append("Steep shot: height is less precise (up to ~10%). Best is ~30-45 deg.")
 
     liquid_ellipse, level = None, None
     liquid_mask = fitting.segment_liquid(img, cup, rim, g)
