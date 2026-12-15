@@ -35,40 +35,15 @@ def segment_cup(img, bbox=None):
         bbox = (x0, y0, x1 - x0, y1 - y0)
     mask = np.zeros((h, w), np.uint8)
     bgd, fgd = np.zeros((1, 65)), np.zeros((1, 65))
+    cv2.setRNGSeed(0)  # GrabCut is randomised; keep results repeatable
     cv2.grabCut(img, mask, tuple(int(v) for v in bbox), bgd, fgd, 5, cv2.GC_INIT_WITH_RECT)
     fg = ((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD)).astype(np.uint8)
     fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    # background blobs touching the cup stick to it as thin bumps; an opening sized to
+    # the cup removes them
+    k = max(5, int(0.04 * min(bbox[2], bbox[3])) | 1)
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
     return _largest_component(fg)
-
-
-def segment_liquid(img, cup_mask, rim, geometry=None, min_frac=0.01, thresh=28.0):
-    """Mask of liquid inside the cup, or None if the cup looks empty.
-
-    Reference 'empty' colour = the inside back wall, i.e. cup pixels between the
-    top of the rim and the rim centre (liquid never reaches there unless overfull).
-    The rim itself (often a darker line) is cut out so it can't join the liquid.
-    """
-    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(float)
-    rows = np.arange(img.shape[0])[:, None]
-    band = (cup_mask > 0) & (rows > rim.cy - 0.7 * rim.b) & (rows < rim.cy)
-    if band.sum() < 20:
-        return None
-    ref = np.median(lab[band], 0)
-    liquid = ((np.linalg.norm(lab - ref, axis=2) > thresh) & (cup_mask > 0)).astype(np.uint8)
-    band = rim_band(geometry, rim, cup_mask.shape) if geometry is not None else None
-    if band is not None:
-        liquid[band > 0] = 0
-    liquid = cv2.morphologyEx(liquid, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
-    # the front rim line can split the liquid seen through the opening from the liquid
-    # seen through the wall, so keep every sizeable piece, not just the largest
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(liquid, 8)
-    if n > 1:
-        areas = stats[1:, cv2.CC_STAT_AREA]
-        keep = 1 + np.nonzero(areas >= 0.05 * areas.max())[0]
-        liquid = np.isin(labels, keep).astype(np.uint8)
-    if liquid.sum() < min_frac * cup_mask.sum():
-        return None
-    return liquid
 
 
 def rim_band(g, rim, shape):
@@ -118,7 +93,12 @@ def fit_rim(mask):
     rows = np.nonzero(mask.any(1))[0]
     top, bot = rows.min(), rows.max()
     upper = rows[rows < top + 0.6 * (bot - top)]
-    widths = np.array([np.ptp(np.nonzero(mask[r])[0]) for r in upper], float)
+    # width = twice the *smaller* side: a bump stuck on one side doesn't count
+    widths = []
+    for r in upper:
+        xs = np.nonzero(mask[r])[0]
+        widths.append(2 * min(cx - xs[0], xs[-1] - cx))
+    widths = np.array(widths, float)
     widths = np.convolve(widths, np.ones(5) / 5, mode="same")   # smooth out jaggies
     best = widths.max()
     # below the rim's ends the walls keep the width almost the same, so take the highest
@@ -175,6 +155,12 @@ def inner_edge_distance(img, cup_mask):
     return cv2.distanceTransform((edges == 0).astype(np.uint8), cv2.DIST_L2, 5)
 
 
+def fit_quality(g, outline):
+    """Share of the cup's outline that the fitted shape matches to within 3 px."""
+    pts = outline[:: max(len(outline) // 400, 1)]
+    return float(np.mean(_dist_to_polygon(pts, silhouette(g)) < 3.0))
+
+
 def refine_geometry(g0, outline, edge_dist=None):
     """Adjust pose and shape so the predicted cup outline matches the observed one.
 
@@ -185,7 +171,8 @@ def refine_geometry(g0, outline, edge_dist=None):
     from dataclasses import replace
     from scipy.optimize import least_squares
 
-    pts = outline[:: max(len(outline) // 400, 1)]   # ~400 points is plenty
+    all_pts = outline[:: max(len(outline) // 400, 1)]   # ~400 points is plenty
+    pts = all_pts
 
     def make(p):
         return replace(g0, tilt=p[0], axis_x=p[1], bottom_up=p[2], bottom_depth=p[3],
@@ -206,8 +193,24 @@ def refine_geometry(g0, outline, edge_dist=None):
 
     p0 = np.array([g0.tilt, g0.axis_x, g0.bottom_up, g0.bottom_depth, g0.height,
                    g0.bottom_radius, g0.roll])
-    res = least_squares(residuals, p0, loss="soft_l1", f_scale=2.0, x_scale="jac")
-    return make(res.x)
+    # Fit, then drop outline points far from the fitted shape (background stuck to the
+    # cup in the mask) and fit again. Each round starts from the previous answer.
+    # physical limits: camera between nearly level and nearly overhead, phone roughly
+    # upright, a sensible base and height for the given rim
+    R = g0.rim_radius
+    lo = [np.radians(5), -np.inf, -np.inf, 1e-3, 0.3 * R, 0.2 * R, np.radians(-20)]
+    hi = [np.radians(85), np.inf, np.inf, np.inf, 6.0 * R, 1.5 * R, np.radians(20)]
+    p0 = np.clip(p0, np.array(lo) + 1e-6, np.array(hi) - 1e-6)
+    for _ in range(3):
+        res = least_squares(residuals, p0, loss="soft_l1", f_scale=2.0, x_scale="jac",
+                            bounds=(lo, hi))
+        p0 = res.x
+        d = _dist_to_polygon(all_pts, silhouette(make(p0)))
+        keep = d < max(3.0, 3.0 * np.median(d))
+        if keep.all() or keep.sum() < 0.5 * len(all_pts):
+            break
+        pts = all_pts[keep]
+    return make(p0)
 
 
 def liquid_region(g, z, shape):
@@ -221,22 +224,57 @@ def liquid_region(g, z, shape):
     return out
 
 
-def fit_level(g, liquid_mask, ignore):
-    """Liquid height (cm above table) whose predicted region best matches the liquid pixels.
+def fit_level(img, g, cup_mask, ignore, min_contrast=20.0):
+    """Liquid height (cm above table), or None if the cup looks empty.
 
-    Scores every candidate level by how many pixels disagree; rim pixels are ignored.
+    For each candidate level, the cup's pixels are split into three groups: the liquid
+    surface (seen from above, often lighter), the liquid body, and the rest of the cup.
+    The right level is the one where all groups are most uniform in colour. No reference
+    colour is needed, so it works even when the cup is nearly full. If the liquid groups
+    don't differ in colour from the rest of the cup (median colours), it is empty.
     """
     from scipy.optimize import minimize_scalar
-    valid = ignore == 0
-    obs = liquid_mask.astype(bool) & valid
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(float)
+    valid = cv2.erode(cup_mask.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool) & (ignore == 0)
+    ys, xs = np.nonzero(valid)
+    if len(ys) < 100:
+        return None
+    col = lab[ys, xs]
+    n = len(col)
+
+    def groups(z):
+        hull = liquid_region(g, z, cup_mask.shape)[ys, xs].astype(bool)
+        surf_img = np.zeros(cup_mask.shape, np.uint8)
+        pts = g.project_circle(z, float(g.inner_radius(z)), 180)
+        cv2.fillPoly(surf_img, [np.round(pts * 16).astype(np.int32)], 1, cv2.LINE_8, shift=4)
+        surf = surf_img[ys, xs].astype(bool) & hull
+        return surf, hull & ~surf, ~hull
+
+    def sse(mask):
+        k = int(mask.sum())
+        if k == 0:
+            return 0.0
+        c = col[mask]
+        return float(((c - c.mean(0)) ** 2).sum())
 
     def cost(z):
-        pred = liquid_region(g, z, liquid_mask.shape).astype(bool) & valid
-        return float(np.count_nonzero(pred ^ obs))
+        surf, body, rest = groups(z)
+        if (surf | body).sum() < 0.02 * n or rest.sum() < 0.02 * n:
+            return float("inf")
+        return sse(surf) + sse(body) + sse(rest)
 
     zs = np.linspace(g.base, g.height, 60)
-    z0 = zs[np.argmin([cost(z) for z in zs])]
+    costs = [cost(z) for z in zs]
+    if not np.isfinite(min(costs)):
+        return None
+    z0 = zs[int(np.argmin(costs))]
     step = zs[1] - zs[0]
     res = minimize_scalar(cost, bounds=(max(g.base, z0 - step), min(g.height, z0 + step)),
                           method="bounded", options={"xatol": 1e-3})
-    return float(res.x) if res.fun <= cost(z0) else float(z0)
+    z = float(res.x) if res.fun <= cost(z0) else float(z0)
+
+    surf, body, rest = groups(z)
+    ref = np.median(col[rest], 0)
+    contrast = max(np.linalg.norm(np.median(col[m], 0) - ref) if m.sum() >= 0.01 * n else 0.0
+                   for m in (surf, body))
+    return z if contrast >= min_contrast else None

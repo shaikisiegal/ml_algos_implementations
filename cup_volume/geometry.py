@@ -155,7 +155,7 @@ def solve_geometry(cam, rim, bottom, rim_diameter_cm, wall=0.3, base=0.5):
 
     height = -_height_offset(cam, tilt, rim_up, rim_depth, bottom.cy)
     if height <= 0:
-        raise ValueError("Bottom ellipse is not below the rim - check detection.")
+        height = 2 * rim_r  # rough start went wrong; begin from a typical cup, the fit corrects it
     s, c = math.sin(tilt), math.cos(tilt)
     bottom_up = rim_up - height * c
     bottom_depth = rim_depth + height * s

@@ -22,6 +22,7 @@ class Measurement:
     target_ml: Optional[float] = None
     target_level_cm: Optional[float] = None
     warnings: list = field(default_factory=list)
+    fit_quality: float = 1.0   # share of the outline the fitted cup matches (1.0 = all)
 
     @property
     def missing_ml(self):
@@ -38,6 +39,7 @@ class Measurement:
             "rim_diameter_cm": round(2 * g.rim_radius, 2),
             "bottom_diameter_cm": round(2 * g.bottom_radius, 2),
             "capacity_ml": round(self.capacity_ml),
+            "fit_quality": round(self.fit_quality, 2),
             "current_ml": round(self.current_ml),
         }
         if self.target_ml is not None:
@@ -95,7 +97,8 @@ def measure(img, rim_diameter_cm=None, target_ml=None, wall_cm=0.3, base_cm=0.5,
     g = solve_geometry(cam, rim, bottom, NOMINAL, wall_cm, base_cm)
 
     # exact refinement: predicted outline vs the cup's outline
-    g = fitting.refine_geometry(g, fitting.outline_points(cup),
+    outline = fitting.outline_points(cup)
+    g = fitting.refine_geometry(g, outline,
                                 fitting.inner_edge_distance(img, cup))
     if known_capacity_ml is not None:
         g = rescale(g, scale_to_capacity(g, known_capacity_ml))
@@ -104,6 +107,11 @@ def measure(img, rim_diameter_cm=None, target_ml=None, wall_cm=0.3, base_cm=0.5,
     rim = g.ellipse_at(g.height, g.rim_radius)
     bottom = g.ellipse_at(0.0, g.bottom_radius)
 
+    quality = fitting.fit_quality(g, outline)
+    at_limit = abs(math.degrees(g.roll)) > 19 or not 6 < math.degrees(g.tilt) < 84
+    if quality < 0.75 or at_limit:
+        warnings.append(f"Unreliable fit (outline match {quality:.0%}). Retake the photo, "
+                        "or draw the box tighter around the cup.")
     deg = math.degrees(g.tilt)
     if deg < 15:
         warnings.append("Shot almost from the side: rim is hard to read. Aim ~30-45 deg from above.")
@@ -113,13 +121,13 @@ def measure(img, rim_diameter_cm=None, target_ml=None, wall_cm=0.3, base_cm=0.5,
         warnings.append("Steep shot: height is less precise (up to ~10%). Best is ~30-45 deg.")
 
     liquid_ellipse, level = None, None
-    liquid_mask = fitting.segment_liquid(img, cup, rim, g)
-    if liquid_mask is not None:
-        level = fitting.fit_level(g, liquid_mask, fitting.rim_band(g, rim, cup.shape))
+    level = fitting.fit_level(img, g, cup, fitting.rim_band(g, rim, cup.shape))
+    if level is not None:
         liquid_ellipse = g.ellipse_at(level, float(g.inner_radius(level)))
     current = g.volume_to_level(level) if level is not None else 0.0
 
-    m = Measurement(g, rim, bottom, liquid_ellipse, g.capacity, current, level, warnings=warnings)
+    m = Measurement(g, rim, bottom, liquid_ellipse, g.capacity, current, level, warnings=warnings,
+                    fit_quality=quality)
     if target_ml is not None:
         m.target_ml = float(target_ml)
         m.target_level_cm = g.level_for_volume(target_ml)
