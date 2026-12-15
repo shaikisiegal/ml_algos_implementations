@@ -101,25 +101,28 @@ class CupGeometry:
         elevation = self.tilt - math.atan((cam.cy0 - v) / cam.f)
         return Ellipse(u, v, a, a * math.sin(max(elevation, 0.0)))
 
+    def project_points(self, x, away, z):
+        """Image points of world points given relative to the cup axis: `x` sideways,
+        `away` horizontally away from the camera, `z` height above the table (cm)."""
+        cam = self.camera
+        s, c = math.sin(self.tilt), math.cos(self.tilt)
+        x, away, z = (np.asarray(t, float) for t in (x, away, z))
+        up = self.bottom_up + z * c + away * s
+        depth = self.bottom_depth - z * s + away * c
+        u = cam.f * (self.axis_x + x) / depth
+        v = -cam.f * up / depth
+        if self.roll:
+            c_, s_ = math.cos(self.roll), math.sin(self.roll)
+            u, v = c_ * u - s_ * v, s_ * u + c_ * v
+        return np.stack([cam.cx0 + u, cam.cy0 + v], -1)
+
     def project_circle(self, z, radius, n=360):
         """Exact pinhole projection of the 3D horizontal circle (height z, given radius).
 
         Returns an (n, 2) array of image points; index 0..n/2 is the far (back) half.
         """
-        cam = self.camera
-        s, c = math.sin(self.tilt), math.cos(self.tilt)
-        up0, d0 = self.axis_point(z)
         phi = np.linspace(0, 2 * math.pi, n, endpoint=False)
-        x = self.axis_x + radius * np.cos(phi)
-        away = radius * np.sin(phi)          # horizontal distance away from the camera
-        up = up0 + away * s
-        depth = d0 + away * c
-        u = cam.f * x / depth
-        v = -cam.f * up / depth
-        if self.roll:
-            c_, s_ = math.cos(self.roll), math.sin(self.roll)
-            u, v = c_ * u - s_ * v, s_ * u + c_ * v
-        return np.stack([cam.cx0 + u, cam.cy0 + v], 1)
+        return self.project_points(radius * np.cos(phi), radius * np.sin(phi), np.full(n, float(z)))
 
     def level_from_ellipse_center(self, v):
         """Height above the table of a horizontal circle whose ellipse centre is at image row v."""

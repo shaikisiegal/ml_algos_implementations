@@ -16,14 +16,28 @@ from .geometry import Ellipse
 
 # ---------- segmentation ----------
 
+def _surface_and_shadow(img, ref):
+    """Pixels that look like the table: its colour, or the same hue but darker (shadow)."""
+    f = img.astype(np.float32) + 1.0
+    ref = np.asarray(ref, np.float32) + 1.0
+    chroma = f / f.sum(2, keepdims=True)
+    same_hue = np.linalg.norm(chroma - ref / ref.sum(), axis=2) < 0.025
+    ratio = f.sum(2) / ref.sum()
+    return same_hue & (ratio > 0.25) & (ratio < 1.1)
+
+
 def segment_cup(img, bbox=None):
-    """Binary mask (uint8 0/1) of the cup."""
+    """Binary mask (uint8 0/1) of the cup.
+
+    On a plain table, pixels with the table's hue (including its darker shadow) are
+    marked as probable background first, so a cast shadow isn't taken for the cup.
+    """
     h, w = img.shape[:2]
     if bbox is None:
         border = np.concatenate([img[:8].reshape(-1, 3), img[-8:].reshape(-1, 3),
                                  img[:, :8].reshape(-1, 3), img[:, -8:].reshape(-1, 3)])
         bg = np.median(border, 0)
-        diff = np.linalg.norm(img.astype(float) - bg, axis=2) > 30
+        diff = (np.linalg.norm(img.astype(float) - bg, axis=2) > 30) & ~_surface_and_shadow(img, bg)
         diff = _largest_component(cv2.morphologyEx(diff.astype(np.uint8), cv2.MORPH_OPEN,
                                                    np.ones((5, 5), np.uint8)))
         ys, xs = np.nonzero(diff)
@@ -33,15 +47,29 @@ def segment_cup(img, bbox=None):
         x0, y0 = max(xs.min() - pad, 1), max(ys.min() - pad, 1)
         x1, y1 = min(xs.max() + pad, w - 2), min(ys.max() + pad, h - 2)
         bbox = (x0, y0, x1 - x0, y1 - y0)
-    mask = np.zeros((h, w), np.uint8)
+    x, y, bw, bh = (int(v) for v in bbox)
+
+    # a plain table around the box -> we know its colour, and can spot its shadow
+    pad = 12
+    ring = np.zeros((h, w), bool)
+    ring[max(y - pad, 0):y + bh + pad, max(x - pad, 0):x + bw + pad] = True
+    ring[y:y + bh, x:x + bw] = False
+    lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB).astype(np.float32)
+    plain = ring.any() and float(np.median(np.linalg.norm(lab[ring] - np.median(lab[ring], 0), axis=1))) < 6
+
+    mask = np.full((h, w), cv2.GC_BGD, np.uint8)
+    mask[y:y + bh, x:x + bw] = cv2.GC_PR_FGD
+    if plain:
+        table = _surface_and_shadow(img, np.median(img[ring], 0))
+        mask[(mask == cv2.GC_PR_FGD) & table] = cv2.GC_PR_BGD
     bgd, fgd = np.zeros((1, 65)), np.zeros((1, 65))
     cv2.setRNGSeed(0)  # GrabCut is randomised; keep results repeatable
-    cv2.grabCut(img, mask, tuple(int(v) for v in bbox), bgd, fgd, 5, cv2.GC_INIT_WITH_RECT)
+    cv2.grabCut(img, mask, None, bgd, fgd, 5, cv2.GC_INIT_WITH_MASK)
     fg = ((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD)).astype(np.uint8)
     fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
     # background blobs touching the cup stick to it as thin bumps; an opening sized to
     # the cup removes them
-    k = max(5, int(0.04 * min(bbox[2], bbox[3])) | 1)
+    k = max(5, int(0.04 * min(bw, bh)) | 1)
     fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
     return _largest_component(fg)
 

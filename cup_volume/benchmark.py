@@ -30,7 +30,7 @@ LIQUIDS = {            # BGR
 }
 
 
-def random_scene(i, seed=12345):
+def random_scene(i, seed=12345, real=True):
     r = np.random.default_rng(seed + i)
     rim = r.uniform(5.5, 10.0)
     height = r.uniform(5.0, 14.0)
@@ -53,7 +53,22 @@ def random_scene(i, seed=12345):
         textured=bool(r.random() < 0.5),
         liquid=LIQUIDS[liquid_name],
         seed=int(seed + i),
+        **(realistic(r) if real else {}),
     ), ("empty" if empty else liquid_name)
+
+
+
+def realistic(r):
+    """See-through glass, reflections and a cast shadow, each at a random strength."""
+    return dict(
+        transparency=r.uniform(0.0, 0.85),
+        liquid_opacity=r.uniform(0.7, 1.0),
+        reflections=r.uniform(0.3, 1.0),
+        shadow=r.uniform(0.2, 0.6),
+        light_azimuth_deg=r.uniform(0, 360),
+        light_elevation_deg=r.uniform(30, 70),
+        bright_rim=bool(r.random() < 0.5),
+    )
 
 
 def true_bbox(sc, rng):
@@ -69,8 +84,8 @@ def true_bbox(sc, rng):
 
 
 def run_one(args):
-    i, out_dir = args
-    sc, liquid_name = random_scene(i)
+    i, out_dir, real = args
+    sc, liquid_name = random_scene(i, real=real)
     img, truth = render(sc)
     bbox = true_bbox(sc, np.random.default_rng(i)) if sc.textured else None
     row = {"id": i, "liquid": liquid_name, "background": "stone" if sc.textured else "plain",
@@ -166,10 +181,12 @@ def main():
     p.add_argument("--n", type=int, default=100)
     p.add_argument("--out", default="bench_out")
     p.add_argument("--workers", type=int, default=os.cpu_count())
+    p.add_argument("--simple", action="store_true",
+                   help="old look: opaque cup, no reflections or shadow")
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
     with Pool(a.workers) as pool:
-        rows = pool.map(run_one, [(i, a.out) for i in range(a.n)])
+        rows = pool.map(run_one, [(i, a.out, not a.simple) for i in range(a.n)])
     keys = sorted({k for r in rows for k in r})
     with open(os.path.join(a.out, "results.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, keys)
