@@ -32,9 +32,17 @@ def test_capacity_and_current_volume(tilt, dist, level, tol):
     assert m.geometry.height == pytest.approx(truth["height_cm"], rel=0.07)
 
 
-def test_empty_cup_reads_zero():
+def test_empty_cup_is_reported_empty():
     m, _ = _run(Scene(tilt_deg=45, distance=22, liquid_level=0))
-    assert m.current_ml < 5
+    assert m.state == "empty"
+    assert m.current_ml == 0
+
+
+def test_nearly_full_cup_is_reported_full():
+    m, truth = _run(Scene(tilt_deg=45, distance=22, liquid_level=9.7))
+    assert truth["current_ml"] > 0.9 * truth["capacity_ml"]
+    assert m.state == "full"
+    assert m.current_ml == pytest.approx(m.capacity_ml)
 
 
 def test_target_line_and_missing_amount():

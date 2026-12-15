@@ -10,6 +10,19 @@ from . import fitting
 from .geometry import Camera, CupGeometry, Ellipse, solve_geometry
 
 
+# Near the bottom or the brim the exact amount isn't worth chasing: report a state instead.
+EMPTY_BELOW = 0.05   # less than 5% of the cup -> "empty"
+FULL_ABOVE = 0.90    # more than 90% of the cup -> "full"
+
+
+def fill_state(current_ml, capacity_ml):
+    if current_ml < EMPTY_BELOW * capacity_ml:
+        return "empty"
+    if current_ml > FULL_ABOVE * capacity_ml:
+        return "full"
+    return "partial"
+
+
 @dataclass
 class Measurement:
     geometry: CupGeometry
@@ -23,6 +36,7 @@ class Measurement:
     target_level_cm: Optional[float] = None
     warnings: list = field(default_factory=list)
     fit_quality: float = 1.0   # share of the outline the fitted cup matches (1.0 = all)
+    state: str = "partial"     # "empty", "partial" or "full"
 
     @property
     def missing_ml(self):
@@ -40,6 +54,7 @@ class Measurement:
             "bottom_diameter_cm": round(2 * g.bottom_radius, 2),
             "capacity_ml": round(self.capacity_ml),
             "fit_quality": round(self.fit_quality, 2),
+            "state": self.state,
             "current_ml": round(self.current_ml),
         }
         if self.target_ml is not None:
@@ -125,9 +140,14 @@ def measure(img, rim_diameter_cm=None, target_ml=None, wall_cm=0.3, base_cm=0.5,
     if level is not None:
         liquid_ellipse = g.ellipse_at(level, float(g.inner_radius(level)))
     current = g.volume_to_level(level) if level is not None else 0.0
+    state = fill_state(current, g.capacity)
+    if state == "empty":
+        current, level, liquid_ellipse = 0.0, None, None
+    elif state == "full":
+        current, level, liquid_ellipse = g.capacity, None, None
 
     m = Measurement(g, rim, bottom, liquid_ellipse, g.capacity, current, level, warnings=warnings,
-                    fit_quality=quality)
+                    fit_quality=quality, state=state)
     if target_ml is not None:
         m.target_ml = float(target_ml)
         m.target_level_cm = g.level_for_volume(target_ml)
@@ -181,8 +201,8 @@ def annotate(img, m: Measurement):
         _label(out, f"Fill to: {m.target_ml:.0f} ml", (right[0] + 12 * scale, right[1] + 10 * scale),
                ORANGE, 0.8 * scale)
 
-    lines = [f"Cup: {m.capacity_ml:.0f} ml  (h {g.height:.1f} cm)",
-             f"In cup now: {m.current_ml:.0f} ml"]
+    now = {"empty": "Cup is empty", "full": "Cup is full"}.get(m.state, f"In cup now: {m.current_ml:.0f} ml")
+    lines = [f"Cup: {m.capacity_ml:.0f} ml  (h {g.height:.1f} cm)", now]
     if m.target_ml is not None:
         miss = m.missing_ml
         lines.append(f"Missing: {miss:.0f} ml" if miss >= 0 else f"Too much by: {-miss:.0f} ml")

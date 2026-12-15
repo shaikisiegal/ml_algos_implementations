@@ -18,7 +18,7 @@ import cv2
 import numpy as np
 
 from .geometry import Camera
-from .measure import annotate, measure
+from .measure import annotate, fill_state, measure
 from .synth import Scene, render, _truth_geometry
 
 LIQUIDS = {            # BGR
@@ -35,7 +35,7 @@ def random_scene(i, seed=12345):
     rim = r.uniform(5.5, 10.0)
     height = r.uniform(5.0, 14.0)
     base = r.uniform(0.3, 0.8)
-    empty = r.random() < 0.15
+    empty = r.random() < 0.15      # some empty, and the random level also gives some full
     liquid_name = list(LIQUIDS)[r.integers(len(LIQUIDS))]
     return Scene(
         rim_diameter=rim,
@@ -84,6 +84,7 @@ def run_one(args):
         row.update(ok=True, est_height=m.geometry.height, est_capacity=m.capacity_ml,
                    est_level=m.liquid_level_cm or 0.0, est_current=m.current_ml,
                    est_tilt=math.degrees(m.geometry.tilt), est_roll=math.degrees(m.geometry.roll),
+                   est_state=m.state, true_state=fill_state(truth["current_ml"], truth["capacity_ml"]),
                    flagged=any(w.startswith("Unreliable") for w in m.warnings), quality=m.fit_quality)
         if out_dir:
             vis = annotate(img, m)
@@ -105,10 +106,16 @@ def summarize(rows):
     h_err = np.array([r["est_height"] - r["true_height"] for r in ok])
     h_pct = np.array([100 * (r["est_height"] / r["true_height"] - 1) for r in ok])
     cap_pct = np.array([100 * (r["est_capacity"] / r["true_capacity"] - 1) for r in ok])
-    filled = [r for r in ok if r["true_current"] > 0]
+    # amounts are compared only where both truth and estimate say "partly filled"
+    filled = [r for r in ok if r["true_state"] == "partial" and r["est_state"] == "partial"]
     lvl_err = np.array([r["est_level"] - r["true_level"] for r in filled])
     cur_err = np.array([r["est_current"] - r["true_current"] for r in filled])
-    empty_ok = [r for r in ok if r["true_current"] == 0]
+    states = ("empty", "partial", "full")
+    confusion = {(t, e): sum(1 for r in ok if r["true_state"] == t and r["est_state"] == e)
+                 for t in states for e in states}
+    right = sum(confusion[(t, t)] for t in states)
+    wrong = [f"#{r['id']} true {r['true_state']} ({100 * r['true_current'] / r['true_capacity']:.0f}%) "
+             f"-> {r['est_state']}" for r in ok if r["true_state"] != r["est_state"]]
 
     def stats(name, a, unit):
         a = np.abs(a)
@@ -125,9 +132,12 @@ def summarize(rows):
              f"height within 5%: {np.mean(np.abs(h_pct) <= 5) * 100:.0f}% of cups, "
              f"within 10%: {np.mean(np.abs(h_pct) <= 10) * 100:.0f}%",
              stats("capacity error", cap_pct, "%"),
-             stats("liquid level error", lvl_err, " cm"),
-             stats("liquid amount error", cur_err, " ml"),
-             f"empty cups read as (ml): {[round(r['est_current']) for r in empty_ok]}"]
+             f"empty / partly filled / full: {right} of {len(ok)} right "
+             f"(truth counts: " + ", ".join(f"{t} {sum(confusion[(t, e)] for e in states)}" for t in states) + ")",
+             "  misread: " + ("; ".join(wrong) or "none"),
+             f"partly filled cups ({len(filled)}):",
+             stats("  liquid level error", lvl_err, " cm"),
+             stats("  liquid amount error", cur_err, " ml")]
     for bg in ("plain", "stone"):
         sub = [r for r in ok if r["background"] == bg]
         if sub:
